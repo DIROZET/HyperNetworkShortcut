@@ -307,7 +307,7 @@ public class MainHook implements IXposedHookLoadPackage {
         row.setPadding(padH, 0, padH, 0);
 
         ImageView icon = new ImageView(ctx);
-        icon.setImageResource(android.R.drawable.stat_sys_tether_usb);
+        icon.setImageResource(android.R.drawable.ic_menu_share);
         int accent = Color.parseColor("#0D84FF");
         icon.setImageTintList(ColorStateList.valueOf(active ? accent : Color.parseColor("#4CAF50")));
         LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams((int) (24 * d), (int) (24 * d));
