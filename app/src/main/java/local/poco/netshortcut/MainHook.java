@@ -4,12 +4,16 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import android.view.View;
 
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.HashSet;
+import java.util.Set;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -25,6 +29,8 @@ public class MainHook implements IXposedHookLoadPackage {
             (1L << 2) | (1L << 7) | (1L << 8) | (1L << 9) | (1L << 14);
     private static final int REASON_USER = 0;
 
+    private final Set<String> hookedNetworkClasses = new HashSet<>();
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         String pkg = lpparam.packageName;
@@ -32,7 +38,7 @@ public class MainHook implements IXposedHookLoadPackage {
             hookCellularTileLongClick(lpparam.classLoader);
         }
         if ("com.android.phone".equals(pkg) || "com.android.settings".equals(pkg)) {
-            hookPreferredNetworkFragment(lpparam.classLoader);
+            hookPreferredNetworkScreens(lpparam.classLoader);
         }
     }
 
@@ -54,12 +60,41 @@ public class MainHook implements IXposedHookLoadPackage {
                     protected void beforeHookedMethod(MethodHookParam param) {
                         Context ctx = findContext(param.thisObject, param.args);
                         if (ctx == null) return;
-                        openPreferredNetworkForDefaultSim(ctx);
+                        collapseControlCenter(param.thisObject, ctx);
+                        new Handler(Looper.getMainLooper()).postDelayed(
+                                () -> openPreferredNetworkForDefaultSim(ctx),
+                                80L
+                        );
                         param.setResult(null);
                     }
                 });
             }
         }
+    }
+
+    private void collapseControlCenter(Object tileObj, Context ctx) {
+        // 1) QSTileHost / MiuiQSTileHost collapsePanels()
+        for (String field : new String[]{"mHost", "host"}) {
+            try {
+                Object host = XposedHelpers.getObjectField(tileObj, field);
+                if (host != null) {
+                    XposedHelpers.callMethod(host, "collapsePanels");
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        // 2) StatusBarManager.collapsePanels()
+        try {
+            Object sbm = ctx.getSystemService("statusbar");
+            if (sbm != null) {
+                XposedHelpers.callMethod(sbm, "collapsePanels");
+            }
+        } catch (Throwable ignored) {}
+
+        // 3) Legacy / HyperOS fallback broadcast
+        try {
+            ctx.sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
+        } catch (Throwable ignored) {}
     }
 
     private Context findContext(Object target, Object[] args) {
@@ -107,24 +142,51 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private void hookPreferredNetworkFragment(ClassLoader cl) {
+    private void hookPreferredNetworkScreens(ClassLoader cl) {
         String[] fragCandidates = {
                 "com.android.phone.settings.PreferredNetworkTypeListPreference",
-                "com.android.phone.settings.PreferredNetworkTypeListFragment"
+                "com.android.phone.settings.PreferredNetworkTypeListFragment",
+                "com.android.phone.settings.PreferredNetworkTypeActivity",
+                "com.android.phone.settings.MiuiPreferredNetworkTypeListPreference",
+                "com.android.phone.settings.MiuiPreferredNetworkTypeListFragment",
+                "com.android.settings.network.telephony.PreferredNetworkModePreferenceController"
         };
         for (String clsName : fragCandidates) {
-            Class<?> cls = XposedHelpers.findClassIfExists(clsName, cl);
-            if (cls == null) continue;
-            XposedBridge.hookAllMethods(cls, "onCreate", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    injectStrictNetworkOptions(param.thisObject, cl);
+            hookTargetClass(XposedHelpers.findClassIfExists(clsName, cl), cl);
+        }
+
+        // Catch dynamically loaded PreferredNetwork* classes on HyperOS 3
+        XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Object res = param.getResult();
+                if (!(res instanceof Class<?>)) return;
+                Class<?> c = (Class<?>) res;
+                String name = c.getName();
+                if (name.contains("PreferredNetwork") && !name.contains("$")) {
+                    hookTargetClass(c, c.getClassLoader());
                 }
-            });
-            XposedBridge.hookAllMethods(cls, "onCreatePreferences", new XC_MethodHook() {
+            }
+        });
+    }
+
+    private void hookTargetClass(Class<?> cls, ClassLoader cl) {
+        if (cls == null) return;
+        synchronized (hookedNetworkClasses) {
+            if (!hookedNetworkClasses.add(cls.getName())) return;
+        }
+        XposedBridge.log("HyperNetworkShortcut hooked screen: " + cls.getName());
+
+        String[] lifecycleMethods = {"onCreate", "onCreatePreferences", "onViewCreated", "onResume"};
+        for (String methodName : lifecycleMethods) {
+            XposedBridge.hookAllMethods(cls, methodName, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     injectStrictNetworkOptions(param.thisObject, cl);
+                    new Handler(Looper.getMainLooper()).postDelayed(
+                            () -> injectStrictNetworkOptions(param.thisObject, cl),
+                            150L
+                    );
                 }
             });
         }
@@ -139,24 +201,54 @@ public class MainHook implements IXposedHookLoadPackage {
             Context ctx = (Context) XposedHelpers.callMethod(screen, "getContext");
             int subId = extractSubId(target);
 
-            Class<?> radioPrefCls = XposedHelpers.findClassIfExists(
-                    "miuix.preference.RadioButtonPreference", cl);
-            if (radioPrefCls == null) {
-                radioPrefCls = XposedHelpers.findClassIfExists(
-                        "androidx.preference.Preference", cl);
-            }
-            if (radioPrefCls == null) {
-                radioPrefCls = XposedHelpers.findClassIfExists(
-                        "android.preference.Preference", cl);
-            }
+            Object container = findTargetContainer(screen);
+            Class<?> radioPrefCls = findPreferenceClass(cl, container);
             if (radioPrefCls == null) return;
 
-            addOption(ctx, screen, radioPrefCls, "only_5g_nr", "Только 5G", subId, MASK_NR_ONLY);
-            addOption(ctx, screen, radioPrefCls, "only_4g_lte", "Только 4G", subId, MASK_LTE_ONLY);
-            addOption(ctx, screen, radioPrefCls, "only_3g_umts", "Только 3G", subId, MASK_3G_ONLY);
+            addOption(ctx, container, radioPrefCls, "only_5g_nr", "Только 5G", subId, MASK_NR_ONLY, 100);
+            addOption(ctx, container, radioPrefCls, "only_4g_lte", "Только 4G", subId, MASK_LTE_ONLY, 101);
+            addOption(ctx, container, radioPrefCls, "only_3g_umts", "Только 3G", subId, MASK_3G_ONLY, 102);
+            XposedBridge.log("HyperNetworkShortcut added 5G/4G/3G options into " + container.getClass().getName());
         } catch (Throwable t) {
             XposedBridge.log("HyperNetworkShortcut inject error: " + t);
         }
+    }
+
+    private Object findTargetContainer(Object screen) {
+        try {
+            int count = (int) XposedHelpers.callMethod(screen, "getPreferenceCount");
+            for (int i = 0; i < count; i++) {
+                Object child = XposedHelpers.callMethod(screen, "getPreference", i);
+                if (child != null && child.getClass().getName().contains("Category")) {
+                    return child;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return screen;
+    }
+
+        private Class<?> findPreferenceClass(ClassLoader cl, Object container) {
+        try {
+            int count = (int) XposedHelpers.callMethod(container, "getPreferenceCount");
+            if (count > 0) {
+                Object existing = XposedHelpers.callMethod(container, "getPreference", 0);
+                if (existing != null) {
+                    return existing.getClass();
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        String[] candidates = {
+                "miuix.preference.RadioButtonPreference",
+                "miuix.preference.SingleChoicePreference",
+                "androidx.preference.Preference",
+                "android.preference.Preference"
+        };
+        for (String name : candidates) {
+            Class<?> cls = XposedHelpers.findClassIfExists(name, cl);
+            if (cls != null) return cls;
+        }
+        return null;
     }
 
     private int extractSubId(Object target) {
@@ -178,16 +270,25 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private void addOption(
             Context ctx,
-            Object screen,
+            Object container,
             Class<?> prefCls,
             String key,
             String title,
             int subId,
-            long bitmask
+            long bitmask,
+            int order
     ) throws Throwable {
-        Object pref = XposedHelpers.newInstance(prefCls, ctx);
+        Object pref;
+        try {
+            pref = XposedHelpers.newInstance(prefCls, ctx);
+        } catch (Throwable ignored) {
+            pref = XposedHelpers.newInstance(prefCls, ctx, null);
+        }
         XposedHelpers.callMethod(pref, "setKey", key);
         XposedHelpers.callMethod(pref, "setTitle", title);
+        try {
+            XposedHelpers.callMethod(pref, "setOrder", order);
+        } catch (Throwable ignored) {}
 
         Class<?> listenerCls = null;
         for (Method m : pref.getClass().getMethods()) {
@@ -210,7 +311,7 @@ public class MainHook implements IXposedHookLoadPackage {
             );
             XposedHelpers.callMethod(pref, "setOnPreferenceClickListener", proxy);
         }
-        XposedHelpers.callMethod(screen, "addPreference", pref);
+        XposedHelpers.callMethod(container, "addPreference", pref);
     }
 
     private void applyBitmask(Context ctx, int subId, long bitmask) {
