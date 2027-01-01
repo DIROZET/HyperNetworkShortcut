@@ -10,9 +10,11 @@ import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import android.view.View;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
@@ -25,46 +27,45 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private static final long MASK_NR_ONLY = 1L << 19;
     private static final long MASK_LTE_ONLY = (1L << 12) | (1L << 18);
-    private static final long MASK_3G_ONLY =
-            (1L << 2) | (1L << 7) | (1L << 8) | (1L << 9) | (1L << 14);
+    private static final long MASK_3G_ONLY = (1L << 2) | (1L << 7) | (1L << 8) | (1L << 9) | (1L << 14);
     private static final int REASON_USER = 0;
 
-    private final Set<String> hookedNetworkClasses = new HashSet<>();
+    private final Set<String> hookedClasses = new HashSet<>();
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         String pkg = lpparam.packageName;
         if ("com.android.systemui".equals(pkg) || "miui.systemui.plugin".equals(pkg)) {
-            hookCellularTileLongClick(lpparam.classLoader);
+            hookCellularTile(lpparam.classLoader);
         }
         if ("com.android.phone".equals(pkg) || "com.android.settings".equals(pkg)) {
-            hookPreferredNetworkScreens(lpparam.classLoader);
+            hookTargetClass(XposedHelpers.findClassIfExists(
+                    "com.android.phone.settings.PreferredNetworkTypeListPreference",
+                    lpparam.classLoader), lpparam.classLoader);
+            hookTargetClass(XposedHelpers.findClassIfExists(
+                    "com.android.phone.settings.PreferredNetworkTypeListFragment",
+                    lpparam.classLoader), lpparam.classLoader);
         }
     }
 
-    private void hookCellularTileLongClick(ClassLoader cl) {
-        String[] tileCandidates = {
+    private void hookCellularTile(ClassLoader cl) {
+        String[] tiles = {
                 "com.android.systemui.qs.tiles.CellularTile",
                 "com.android.systemui.qs.tiles.MiuiCellularTile",
                 "miui.systemui.controlcenter.qs.tile.CellularTile"
         };
-        for (String clsName : tileCandidates) {
-            Class<?> cls = XposedHelpers.findClassIfExists(clsName, cl);
+        for (String name : tiles) {
+            Class<?> cls = XposedHelpers.findClassIfExists(name, cl);
             if (cls == null) continue;
             for (Method m : cls.getDeclaredMethods()) {
-                if (!m.getName().equals("handleLongClick") && !m.getName().equals("handleSecondaryClick")) {
-                    continue;
-                }
+                if (!m.getName().equals("handleLongClick") && !m.getName().equals("handleSecondaryClick")) continue;
                 XposedBridge.hookMethod(m, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam param) {
                         Context ctx = findContext(param.thisObject, param.args);
                         if (ctx == null) return;
-                        collapseControlCenter(param.thisObject, ctx);
-                        new Handler(Looper.getMainLooper()).postDelayed(
-                                () -> openPreferredNetworkForDefaultSim(ctx),
-                                80L
-                        );
+                        collapsePanels(param.thisObject, ctx);
+                        new Handler(Looper.getMainLooper()).postDelayed(() -> openNetworkScreen(ctx), 80L);
                         param.setResult(null);
                     }
                 });
@@ -72,26 +73,17 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-    private void collapseControlCenter(Object tileObj, Context ctx) {
-        // 1) QSTileHost / MiuiQSTileHost collapsePanels()
-        for (String field : new String[]{"mHost", "host"}) {
+    private void collapsePanels(Object tile, Context ctx) {
+        for (String f : new String[]{"mHost", "host"}) {
             try {
-                Object host = XposedHelpers.getObjectField(tileObj, field);
-                if (host != null) {
-                    XposedHelpers.callMethod(host, "collapsePanels");
-                }
+                Object h = XposedHelpers.getObjectField(tile, f);
+                if (h != null) XposedHelpers.callMethod(h, "collapsePanels");
             } catch (Throwable ignored) {}
         }
-
-        // 2) StatusBarManager.collapsePanels()
         try {
             Object sbm = ctx.getSystemService("statusbar");
-            if (sbm != null) {
-                XposedHelpers.callMethod(sbm, "collapsePanels");
-            }
+            if (sbm != null) XposedHelpers.callMethod(sbm, "collapsePanels");
         } catch (Throwable ignored) {}
-
-        // 3) Legacy / HyperOS fallback broadcast
         try {
             ctx.sendBroadcast(new Intent(Intent.ACTION_CLOSE_SYSTEM_DIALOGS));
         } catch (Throwable ignored) {}
@@ -104,167 +96,191 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (a instanceof Context) return (Context) a;
             }
         }
-        for (String field : new String[]{"mContext", "context"}) {
+        for (String f : new String[]{"mContext", "context"}) {
             try {
-                Object v = XposedHelpers.getObjectField(target, field);
+                Object v = XposedHelpers.getObjectField(target, f);
                 if (v instanceof Context) return (Context) v;
             } catch (Throwable ignored) {}
         }
         return null;
     }
 
-    private void openPreferredNetworkForDefaultSim(Context ctx) {
+    private void openNetworkScreen(Context ctx) {
         int subId = SubscriptionManager.getDefaultDataSubscriptionId();
         if (!SubscriptionManager.isValidSubscriptionId(subId)) {
             subId = SubscriptionManager.getDefaultSubscriptionId();
         }
-
-        Intent miuiIntent = new Intent();
-        miuiIntent.setComponent(new ComponentName(
+        Intent i = new Intent();
+        i.setComponent(new ComponentName(
                 "com.android.phone",
-                "com.android.phone.settings.PreferredNetworkTypeListPreference"
-        ));
-        miuiIntent.putExtra("android.provider.extra.SUB_ID", subId);
-        miuiIntent.putExtra("subscription", subId);
-        miuiIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                "com.android.phone.settings.PreferredNetworkTypeListPreference"));
+        i.putExtra("android.provider.extra.SUB_ID", subId);
+        i.putExtra("subscription", subId);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         try {
-            ctx.startActivity(miuiIntent);
+            ctx.startActivity(i);
             return;
         } catch (Throwable ignored) {}
-
-        Intent fallback = new Intent("android.settings.NETWORK_OPERATOR_SETTINGS");
-        fallback.putExtra("android.provider.extra.SUB_ID", subId);
-        fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        Intent fb = new Intent("android.settings.NETWORK_OPERATOR_SETTINGS");
+        fb.putExtra("android.provider.extra.SUB_ID", subId);
+        fb.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         try {
-            ctx.startActivity(fallback);
+            ctx.startActivity(fb);
         } catch (Throwable t) {
             XposedBridge.log("HyperNetworkShortcut launch error: " + t);
         }
     }
 
-    private void hookPreferredNetworkScreens(ClassLoader cl) {
-        String[] fragCandidates = {
-                "com.android.phone.settings.PreferredNetworkTypeListPreference",
-                "com.android.phone.settings.PreferredNetworkTypeListFragment",
-                "com.android.phone.settings.PreferredNetworkTypeActivity",
-                "com.android.phone.settings.MiuiPreferredNetworkTypeListPreference",
-                "com.android.phone.settings.MiuiPreferredNetworkTypeListFragment",
-                "com.android.settings.network.telephony.PreferredNetworkModePreferenceController"
-        };
-        for (String clsName : fragCandidates) {
-            hookTargetClass(XposedHelpers.findClassIfExists(clsName, cl), cl);
-        }
-
-        // Catch dynamically loaded PreferredNetwork* classes on HyperOS 3
-        XposedBridge.hookAllMethods(ClassLoader.class, "loadClass", new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam param) {
-                Object res = param.getResult();
-                if (!(res instanceof Class<?>)) return;
-                Class<?> c = (Class<?>) res;
-                String name = c.getName();
-                if (name.contains("PreferredNetwork") && !name.contains("$")) {
-                    hookTargetClass(c, c.getClassLoader());
-                }
-            }
-        });
-    }
-
     private void hookTargetClass(Class<?> cls, ClassLoader cl) {
         if (cls == null) return;
-        synchronized (hookedNetworkClasses) {
-            if (!hookedNetworkClasses.add(cls.getName())) return;
+        synchronized (hookedClasses) {
+            if (!hookedClasses.add(cls.getName())) return;
         }
-        XposedBridge.log("HyperNetworkShortcut hooked screen: " + cls.getName());
-
-        String[] lifecycleMethods = {"onCreate", "onCreatePreferences", "onViewCreated", "onResume"};
-        for (String methodName : lifecycleMethods) {
-            XposedBridge.hookAllMethods(cls, methodName, new XC_MethodHook() {
+        Handler main = new Handler(Looper.getMainLooper());
+        for (String m : new String[]{"onCreate", "onCreatePreferences", "onResume"}) {
+            XposedBridge.hookAllMethods(cls, m, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    injectStrictNetworkOptions(param.thisObject, cl);
-                    new Handler(Looper.getMainLooper()).postDelayed(
-                            () -> injectStrictNetworkOptions(param.thisObject, cl),
-                            150L
-                    );
+                    Object self = param.thisObject;
+                    injectOptions(self, cl);
+                    main.postDelayed(() -> injectOptions(self, cl), 150L);
+                    main.postDelayed(() -> injectOptions(self, cl), 400L);
                 }
             });
         }
     }
 
-    private void injectStrictNetworkOptions(Object target, ClassLoader cl) {
+    private void injectOptions(Object target, ClassLoader cl) {
         try {
-            Object screen = XposedHelpers.callMethod(target, "getPreferenceScreen");
-            if (screen == null) return;
-            if (XposedHelpers.callMethod(screen, "findPreference", "only_5g_nr") != null) return;
+            Object screen = findPreferenceScreen(target, 0);
+            if (screen == null) {
+                XposedBridge.log("HyperNetworkShortcut: screen not found on " + target.getClass().getName());
+                return;
+            }
+            if (callSafe(screen, "findPreference", "only_5g_nr") != null) return;
 
-            Context ctx = (Context) XposedHelpers.callMethod(screen, "getContext");
+            Context ctx = (Context) callSafe(screen, "getContext");
+            if (ctx == null && target instanceof Context) ctx = (Context) target;
+            if (ctx == null) return;
+
+            Object container = findContainer(screen);
+            Class<?> prefCls = findPrefClass(cl, container);
+            if (prefCls == null) return;
+
             int subId = extractSubId(target);
-
-            Object container = findTargetContainer(screen);
-            Class<?> radioPrefCls = findPreferenceClass(cl, container);
-            if (radioPrefCls == null) return;
-
-            addOption(ctx, container, radioPrefCls, "only_5g_nr", "Только 5G", subId, MASK_NR_ONLY, 100);
-            addOption(ctx, container, radioPrefCls, "only_4g_lte", "Только 4G", subId, MASK_LTE_ONLY, 101);
-            addOption(ctx, container, radioPrefCls, "only_3g_umts", "Только 3G", subId, MASK_3G_ONLY, 102);
-            XposedBridge.log("HyperNetworkShortcut added 5G/4G/3G options into " + container.getClass().getName());
+            addOption(ctx, container, prefCls, "only_5g_nr", "Только 5G", subId, MASK_NR_ONLY, 100);
+            addOption(ctx, container, prefCls, "only_4g_lte", "Только 4G", subId, MASK_LTE_ONLY, 101);
+            addOption(ctx, container, prefCls, "only_3g_umts", "Только 3G", subId, MASK_3G_ONLY, 102);
+            XposedBridge.log("HyperNetworkShortcut injected into " + container.getClass().getName());
         } catch (Throwable t) {
             XposedBridge.log("HyperNetworkShortcut inject error: " + t);
         }
     }
 
-    private Object findTargetContainer(Object screen) {
+    private Object findPreferenceScreen(Object obj, int depth) {
+        if (obj == null || depth > 2) return null;
+        if (obj.getClass().getName().endsWith("PreferenceScreen")) return obj;
+
+        Object s = callSafe(obj, "getPreferenceScreen");
+        if (s != null) return s;
+
+        Object pm = callSafe(obj, "getPreferenceManager");
+        if (pm != null) {
+            s = callSafe(pm, "getPreferenceScreen");
+            if (s != null) return s;
+        }
+
+        for (String fmName : new String[]{"getSupportFragmentManager", "getFragmentManager"}) {
+            Object fm = callSafe(obj, fmName);
+            Object list = callSafe(fm, "getFragments");
+            if (list instanceof List<?>) {
+                for (Object frag : (List<?>) list) {
+                    s = findPreferenceScreen(frag, depth + 1);
+                    if (s != null) return s;
+                }
+            }
+        }
+
+        for (Class<?> c = obj.getClass(); c != null && c != Object.class; c = c.getSuperclass()) {
+            for (Field f : c.getDeclaredFields()) {
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(obj);
+                    if (v == null) continue;
+                    String n = v.getClass().getName();
+                    if (n.contains("PreferenceScreen") || n.contains("Fragment") || n.contains("PreferenceCategory")) {
+                        s = findPreferenceScreen(v, depth + 1);
+                        if (s != null) return s;
+                        if (n.contains("PreferenceCategory")) return v;
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private Object callSafe(Object target, String method, Object... args) {
+        if (target == null) return null;
         try {
-            int count = (int) XposedHelpers.callMethod(screen, "getPreferenceCount");
-            for (int i = 0; i < count; i++) {
-                Object child = XposedHelpers.callMethod(screen, "getPreference", i);
+            return XposedHelpers.callMethod(target, method, args);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+        private Object findContainer(Object screen) {
+        Object cnt = callSafe(screen, "getPreferenceCount");
+        if (cnt instanceof Integer) {
+            for (int i = 0; i < (Integer) cnt; i++) {
+                Object child = callSafe(screen, "getPreference", i);
                 if (child != null && child.getClass().getName().contains("Category")) {
                     return child;
                 }
             }
-        } catch (Throwable ignored) {}
+        }
         return screen;
     }
 
-        private Class<?> findPreferenceClass(ClassLoader cl, Object container) {
-        try {
-            int count = (int) XposedHelpers.callMethod(container, "getPreferenceCount");
-            if (count > 0) {
-                Object existing = XposedHelpers.callMethod(container, "getPreference", 0);
-                if (existing != null) {
-                    return existing.getClass();
-                }
-            }
-        } catch (Throwable ignored) {}
-
+    private Class<?> findPrefClass(ClassLoader cl, Object container) {
+        Object cnt = callSafe(container, "getPreferenceCount");
+        if (cnt instanceof Integer && (Integer) cnt > 0) {
+            Object first = callSafe(container, "getPreference", 0);
+            if (first != null) return first.getClass();
+        }
         String[] candidates = {
                 "miuix.preference.RadioButtonPreference",
                 "miuix.preference.SingleChoicePreference",
                 "androidx.preference.Preference",
                 "android.preference.Preference"
         };
-        for (String name : candidates) {
-            Class<?> cls = XposedHelpers.findClassIfExists(name, cl);
-            if (cls != null) return cls;
+        for (String n : candidates) {
+            Class<?> c = XposedHelpers.findClassIfExists(n, cl);
+            if (c != null) return c;
         }
         return null;
     }
 
     private int extractSubId(Object target) {
-        for (String field : new String[]{"mSubId", "subId"}) {
+        for (String f : new String[]{"mSubId", "subId"}) {
             try {
-                return XposedHelpers.getIntField(target, field);
+                return XposedHelpers.getIntField(target, f);
             } catch (Throwable ignored) {}
         }
-        try {
-            Bundle args = (Bundle) XposedHelpers.callMethod(target, "getArguments");
-            if (args != null) {
-                int s = args.getInt("android.provider.extra.SUB_ID",
-                        args.getInt("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID));
+        Object args = callSafe(target, "getArguments");
+        if (args instanceof Bundle) {
+            Bundle b = (Bundle) args;
+            int s = b.getInt("android.provider.extra.SUB_ID",
+                    b.getInt("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID));
+            if (SubscriptionManager.isValidSubscriptionId(s)) return s;
+        }
+        if (target instanceof android.app.Activity) {
+            Intent in = ((android.app.Activity) target).getIntent();
+            if (in != null) {
+                int s = in.getIntExtra("android.provider.extra.SUB_ID",
+                        in.getIntExtra("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID));
                 if (SubscriptionManager.isValidSubscriptionId(s)) return s;
             }
-        } catch (Throwable ignored) {}
+        }
         return SubscriptionManager.getDefaultDataSubscriptionId();
     }
 
@@ -275,7 +291,7 @@ public class MainHook implements IXposedHookLoadPackage {
             String key,
             String title,
             int subId,
-            long bitmask,
+            long mask,
             int order
     ) throws Throwable {
         Object pref;
@@ -284,44 +300,39 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable ignored) {
             pref = XposedHelpers.newInstance(prefCls, ctx, null);
         }
-        XposedHelpers.callMethod(pref, "setKey", key);
-        XposedHelpers.callMethod(pref, "setTitle", title);
-        try {
-            XposedHelpers.callMethod(pref, "setOrder", order);
-        } catch (Throwable ignored) {}
+        callSafe(pref, "setKey", key);
+        callSafe(pref, "setTitle", title);
+        callSafe(pref, "setOrder", order);
 
-        Class<?> listenerCls = null;
         for (Method m : pref.getClass().getMethods()) {
             if (m.getName().equals("setOnPreferenceClickListener") && m.getParameterCount() == 1) {
-                listenerCls = m.getParameterTypes()[0];
+                Class<?> lCls = m.getParameterTypes()[0];
+                Object proxy = Proxy.newProxyInstance(
+                        lCls.getClassLoader(),
+                        new Class<?>[]{lCls},
+                        (p, method, args) -> {
+                            if ("onPreferenceClick".equals(method.getName())) {
+                                applyMask(ctx, subId, mask);
+                                return true;
+                            }
+                            return false;
+                        }
+                );
+                m.invoke(pref, proxy);
                 break;
             }
-        }
-        if (listenerCls != null) {
-            Object proxy = Proxy.newProxyInstance(
-                    listenerCls.getClassLoader(),
-                    new Class<?>[]{listenerCls},
-                    (p, method, args) -> {
-                        if ("onPreferenceClick".equals(method.getName())) {
-                            applyBitmask(ctx, subId, bitmask);
-                            return true;
-                        }
-                        return false;
-                    }
-            );
-            XposedHelpers.callMethod(pref, "setOnPreferenceClickListener", proxy);
         }
         XposedHelpers.callMethod(container, "addPreference", pref);
     }
 
-    private void applyBitmask(Context ctx, int subId, long bitmask) {
+    private void applyMask(Context ctx, int subId, long mask) {
         TelephonyManager tm = ctx.getSystemService(TelephonyManager.class);
         if (tm == null) return;
         TelephonyManager subTm = SubscriptionManager.isValidSubscriptionId(subId)
                 ? tm.createForSubscriptionId(subId)
                 : tm;
         try {
-            XposedHelpers.callMethod(subTm, "setAllowedNetworkTypesForReason", REASON_USER, bitmask);
+            XposedHelpers.callMethod(subTm, "setAllowedNetworkTypesForReason", REASON_USER, mask);
         } catch (Throwable t) {
             XposedBridge.log("HyperNetworkShortcut setAllowedNetworkTypes error: " + t);
         }
