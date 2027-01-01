@@ -9,6 +9,7 @@ import android.telephony.TelephonyManager;
 import android.view.View;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -196,7 +197,7 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
         if (listenerCls != null) {
-            Object proxy = java.lang.reflect.Proxy.newProxyInstance(
+            Object proxy = Proxy.newProxyInstance(
                     listenerCls.getClassLoader(),
                     new Class<?>[]{listenerCls},
                     (p, method, args) -> {
