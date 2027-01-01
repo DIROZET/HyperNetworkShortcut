@@ -297,26 +297,49 @@ public class MainHook implements IXposedHookLoadPackage {
     }
 
     private LinearLayout buildUsbRow(Context ctx, ViewGroup parent, boolean active) {
-        View sample = parent.getChildAt(parent.getChildCount() - 1);
         float d = ctx.getResources().getDisplayMetrics().density;
+        View sample = parent.getChildCount() > 0
+                ? parent.getChildAt(parent.getChildCount() - 1) : null;
+
+        // Ищем реальную белую карточку внутри 4-го пункта, чтобы снять её отступы и высоту
+        View card = sample;
+        if (sample instanceof ViewGroup && ((ViewGroup) sample).getChildCount() == 1) {
+            View inner = ((ViewGroup) sample).getChildAt(0);
+            if (inner != null && inner.getWidth() > 0) {
+                card = inner;
+            }
+        }
+
+        int sideMargin = (int) (16 * d);
+        int topMargin = (int) (6 * d);
+        int bottomMargin = (int) (16 * d);
+        int rowHeight = card != null && card.getHeight() > 0 ? card.getHeight() : (int) (58 * d);
+        int padH = (int) (16 * d);
+
+        if (card != null && card.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams cmp = (ViewGroup.MarginLayoutParams) card.getLayoutParams();
+            if (cmp.leftMargin > 0) sideMargin = cmp.leftMargin;
+        }
+        if (sample != null && sample.getPaddingLeft() > 0 && sideMargin == (int) (16 * d)) {
+            sideMargin = sample.getPaddingLeft();
+        }
+        if (card != null && card.getPaddingLeft() > 0) {
+            padH = card.getPaddingLeft();
+        }
 
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
+
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                sample != null && sample.getHeight() > 0 ? sample.getHeight() : (int) (58 * d));
-        if (sample != null && sample.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
-            ViewGroup.MarginLayoutParams smp = (ViewGroup.MarginLayoutParams) sample.getLayoutParams();
-            lp.setMargins(smp.leftMargin, smp.topMargin, smp.rightMargin, smp.bottomMargin);
-        }
+                ViewGroup.LayoutParams.MATCH_PARENT, rowHeight);
+        lp.setMargins(sideMargin, topMargin, sideMargin, bottomMargin);
         row.setLayoutParams(lp);
-        if (sample != null && sample.getBackground() != null && sample.getBackground().getConstantState() != null) {
-            row.setBackground(sample.getBackground().getConstantState().newDrawable(ctx.getResources()).mutate());
-        } else {
-            row.setBackgroundColor(Color.WHITE);
-        }
-        int padH = sample != null && sample.getPaddingLeft() > 0 ? sample.getPaddingLeft() : (int) (18 * d);
+
+        android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
+        bg.setColor(Color.WHITE);
+        bg.setCornerRadius(16 * d);
+        row.setBackground(bg);
         row.setPadding(padH, 0, padH, 0);
 
         ImageView icon = new ImageView(ctx);
