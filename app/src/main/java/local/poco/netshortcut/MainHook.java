@@ -1,5 +1,6 @@
 package local.poco.netshortcut;
 
+import android.app.Activity;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
@@ -153,10 +154,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private void injectOptions(Object target, ClassLoader cl) {
         try {
             Object screen = findPreferenceScreen(target, 0);
-            if (screen == null) {
-                XposedBridge.log("HyperNetworkShortcut: screen not found on " + target.getClass().getName());
-                return;
-            }
+            if (screen == null) return;
             if (callSafe(screen, "findPreference", "only_5g_nr") != null) return;
 
             Context ctx = (Context) callSafe(screen, "getContext");
@@ -168,16 +166,58 @@ public class MainHook implements IXposedHookLoadPackage {
             if (prefCls == null) return;
 
             int subId = extractSubId(target);
-            addOption(ctx, container, prefCls, "only_5g_nr", "Только 5G", subId, MASK_NR_ONLY, 100);
-            addOption(ctx, container, prefCls, "only_4g_lte", "Только 4G", subId, MASK_LTE_ONLY, 101);
-            addOption(ctx, container, prefCls, "only_3g_umts", "Только 3G", subId, MASK_3G_ONLY, 102);
-            XposedBridge.log("HyperNetworkShortcut injected into " + container.getClass().getName());
+            Object p5 = addOption(ctx, target, container, prefCls, "only_5g_nr", "Только 5G", subId, MASK_NR_ONLY, 100);
+            Object p4 = addOption(ctx, target, container, prefCls, "only_4g_lte", "Только 4G", subId, MASK_LTE_ONLY, 101);
+            Object p3 = addOption(ctx, target, container, prefCls, "only_3g_umts", "Только 3G", subId, MASK_3G_ONLY, 102);
+
+            syncCheckedState(ctx, container, subId, p5, p4, p3);
         } catch (Throwable t) {
             XposedBridge.log("HyperNetworkShortcut inject error: " + t);
         }
     }
 
-    private Object findPreferenceScreen(Object obj, int depth) {
+    private void syncCheckedState(Context ctx, Object container, int subId, Object p5, Object p4, Object p3) {
+        new Thread(() -> {
+            long current = readCurrentMask(ctx, subId);
+            new Handler(Looper.getMainLooper()).post(() -> {
+                boolean is5 = current == MASK_NR_ONLY;
+                boolean is4 = current == MASK_LTE_ONLY;
+                boolean is3 = current == MASK_3G_ONLY;
+                if (is5 || is4 || is3) {
+                    uncheckNativeItems(container);
+                }
+                callSafe(p5, "setChecked", is5);
+                callSafe(p4, "setChecked", is4);
+                callSafe(p3, "setChecked", is3);
+            });
+        }).start();
+    }
+
+    private long readCurrentMask(Context ctx, int subId) {
+        try {
+            TelephonyManager tm = ctx.getSystemService(TelephonyManager.class);
+            if (tm == null) return -1L;
+            TelephonyManager subTm = SubscriptionManager.isValidSubscriptionId(subId)
+                    ? tm.createForSubscriptionId(subId) : tm;
+            Object res = XposedHelpers.callMethod(subTm, "getAllowedNetworkTypesForReason", REASON_USER);
+            if (res instanceof Long) return (Long) res;
+        } catch (Throwable ignored) {}
+        return -1L;
+    }
+
+    private void uncheckNativeItems(Object container) {
+        Object cnt = callSafe(container, "getPreferenceCount");
+        if (!(cnt instanceof Integer)) return;
+        for (int i = 0; i < (Integer) cnt; i++) {
+            Object item = callSafe(container, "getPreference", i);
+            Object key = callSafe(item, "getKey");
+            if (!"only_5g_nr".equals(key) && !"only_4g_lte".equals(key) && !"only_3g_umts".equals(key)) {
+                callSafe(item, "setChecked", false);
+            }
+        }
+    }
+
+        private Object findPreferenceScreen(Object obj, int depth) {
         if (obj == null || depth > 2) return null;
         if (obj.getClass().getName().endsWith("PreferenceScreen")) return obj;
 
@@ -228,7 +268,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-        private Object findContainer(Object screen) {
+    private Object findContainer(Object screen) {
         Object cnt = callSafe(screen, "getPreferenceCount");
         if (cnt instanceof Integer) {
             for (int i = 0; i < (Integer) cnt; i++) {
@@ -273,8 +313,8 @@ public class MainHook implements IXposedHookLoadPackage {
                     b.getInt("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID));
             if (SubscriptionManager.isValidSubscriptionId(s)) return s;
         }
-        if (target instanceof android.app.Activity) {
-            Intent in = ((android.app.Activity) target).getIntent();
+        if (target instanceof Activity) {
+            Intent in = ((Activity) target).getIntent();
             if (in != null) {
                 int s = in.getIntExtra("android.provider.extra.SUB_ID",
                         in.getIntExtra("subscription", SubscriptionManager.INVALID_SUBSCRIPTION_ID));
@@ -284,8 +324,9 @@ public class MainHook implements IXposedHookLoadPackage {
         return SubscriptionManager.getDefaultDataSubscriptionId();
     }
 
-    private void addOption(
+    private Object addOption(
             Context ctx,
+            Object target,
             Object container,
             Class<?> prefCls,
             String key,
@@ -303,6 +344,7 @@ public class MainHook implements IXposedHookLoadPackage {
         callSafe(pref, "setKey", key);
         callSafe(pref, "setTitle", title);
         callSafe(pref, "setOrder", order);
+        callSafe(pref, "setChecked", false);
 
         for (Method m : pref.getClass().getMethods()) {
             if (m.getName().equals("setOnPreferenceClickListener") && m.getParameterCount() == 1) {
@@ -312,7 +354,8 @@ public class MainHook implements IXposedHookLoadPackage {
                         new Class<?>[]{lCls},
                         (p, method, args) -> {
                             if ("onPreferenceClick".equals(method.getName())) {
-                                applyMask(ctx, subId, mask);
+                                uncheckNativeItems(container);
+                                applyMaskAndClose(ctx, target, subId, mask);
                                 return true;
                             }
                             return false;
@@ -323,18 +366,25 @@ public class MainHook implements IXposedHookLoadPackage {
             }
         }
         XposedHelpers.callMethod(container, "addPreference", pref);
+        return pref;
     }
 
-    private void applyMask(Context ctx, int subId, long mask) {
-        TelephonyManager tm = ctx.getSystemService(TelephonyManager.class);
-        if (tm == null) return;
-        TelephonyManager subTm = SubscriptionManager.isValidSubscriptionId(subId)
-                ? tm.createForSubscriptionId(subId)
-                : tm;
-        try {
-            XposedHelpers.callMethod(subTm, "setAllowedNetworkTypesForReason", REASON_USER, mask);
-        } catch (Throwable t) {
-            XposedBridge.log("HyperNetworkShortcut setAllowedNetworkTypes error: " + t);
+    private void applyMaskAndClose(Context ctx, Object target, int subId, long mask) {
+        new Thread(() -> {
+            try {
+                TelephonyManager tm = ctx.getSystemService(TelephonyManager.class);
+                if (tm == null) return;
+                TelephonyManager subTm = SubscriptionManager.isValidSubscriptionId(subId)
+                        ? tm.createForSubscriptionId(subId) : tm;
+                XposedHelpers.callMethod(subTm, "setAllowedNetworkTypesForReason", REASON_USER, mask);
+                XposedBridge.log("HyperNetworkShortcut applied mask: " + mask + " subId=" + subId);
+            } catch (Throwable t) {
+                XposedBridge.log("HyperNetworkShortcut setAllowedNetworkTypes error: " + t);
+            }
+        }).start();
+
+        if (target instanceof Activity) {
+            ((Activity) target).finish();
         }
     }
 }
