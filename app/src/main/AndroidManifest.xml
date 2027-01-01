@@ -1,4 +1,4 @@
-<manifest xmlns:android="https://android.com">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <application android:label="HyperOS Network Shortcut">
         <meta-data
             android:name="xposedmodule"
