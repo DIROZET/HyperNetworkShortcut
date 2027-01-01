@@ -201,9 +201,22 @@ public class MainHook implements IXposedHookLoadPackage {
         ViewGroup rv = findUsbListContainer(root);
         if (rv == null) return;
 
-        LinearLayout row = buildUsbRow(act, rv, isUsbTetheringActive());
+        rv.setPadding(rv.getPaddingLeft(), rv.getPaddingTop(), rv.getPaddingRight(), 0);
+        try {
+            XposedHelpers.callMethod(rv, "setClipToPadding", false);
+        } catch (Throwable ignored) {}
+
+        boolean active = isUsbTetheringActive();
+        if (active) {
+            clearNativeUsbSelection(rv);
+        }
+
+        LinearLayout row = buildUsbRow(act, rv, active);
         row.setTag(USB_ROW_TAG);
-        row.setOnClickListener(v -> enableUsbTethering(act, null, act));
+        row.setOnClickListener(v -> {
+            clearNativeUsbSelection(rv);
+            enableUsbTethering(act, null, act);
+        });
 
         View child = rv;
         ViewGroup cur = rv.getParent() instanceof ViewGroup ? (ViewGroup) rv.getParent() : null;
@@ -212,8 +225,6 @@ public class MainHook implements IXposedHookLoadPackage {
                     && ((LinearLayout) cur).getOrientation() == LinearLayout.VERTICAL) {
                 int idx = cur.indexOfChild(child) + 1;
                 cur.addView(row, idx);
-                XposedBridge.log("HyperNetworkShortcut added USB модем into vertical LL "
-                        + cur.getClass().getName() + " at index=" + idx);
                 return;
             }
             child = cur;
@@ -223,14 +234,13 @@ public class MainHook implements IXposedHookLoadPackage {
         View content = act.findViewById(android.R.id.content);
         if (content instanceof ViewGroup) {
             float d = act.getResources().getDisplayMetrics().density;
+            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) row.getLayoutParams();
             android.widget.FrameLayout.LayoutParams flp = new android.widget.FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    (int) (58 * d),
+                    lp.height,
                     Gravity.BOTTOM);
-            int m = (int) (16 * d);
-            flp.setMargins(m, 0, m, (int) (24 * d));
+            flp.setMargins(lp.leftMargin, 0, lp.rightMargin, (int) (20 * d));
             ((ViewGroup) content).addView(row, flp);
-            XposedBridge.log("HyperNetworkShortcut added USB модем into android.R.id.content");
         }
     }
 
@@ -298,10 +308,10 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private LinearLayout buildUsbRow(Context ctx, ViewGroup parent, boolean active) {
         float d = ctx.getResources().getDisplayMetrics().density;
-        View sample = parent.getChildCount() > 0
-                ? parent.getChildAt(parent.getChildCount() - 1) : null;
+        int count = parent.getChildCount();
+        View sample = count > 0 ? parent.getChildAt(count - 1) : null;
+        View prev = count > 1 ? parent.getChildAt(count - 2) : null;
 
-        // Ищем реальную белую карточку внутри 4-го пункта, чтобы снять её отступы и высоту
         View card = sample;
         if (sample instanceof ViewGroup && ((ViewGroup) sample).getChildCount() == 1) {
             View inner = ((ViewGroup) sample).getChildAt(0);
@@ -311,7 +321,10 @@ public class MainHook implements IXposedHookLoadPackage {
         }
 
         int sideMargin = (int) (16 * d);
-        int topMargin = (int) (6 * d);
+        int gapBetweenCards = (int) (10 * d);
+        if (prev != null && sample != null && sample.getTop() > prev.getBottom()) {
+            gapBetweenCards = sample.getTop() - prev.getBottom();
+        }
         int bottomMargin = (int) (16 * d);
         int rowHeight = card != null && card.getHeight() > 0 ? card.getHeight() : (int) (58 * d);
         int padH = (int) (16 * d);
@@ -319,6 +332,9 @@ public class MainHook implements IXposedHookLoadPackage {
         if (card != null && card.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
             ViewGroup.MarginLayoutParams cmp = (ViewGroup.MarginLayoutParams) card.getLayoutParams();
             if (cmp.leftMargin > 0) sideMargin = cmp.leftMargin;
+            if (cmp.topMargin + cmp.bottomMargin > 0) {
+                gapBetweenCards = cmp.topMargin + cmp.bottomMargin;
+            }
         }
         if (sample != null && sample.getPaddingLeft() > 0 && sideMargin == (int) (16 * d)) {
             sideMargin = sample.getPaddingLeft();
@@ -327,13 +343,30 @@ public class MainHook implements IXposedHookLoadPackage {
             padH = card.getPaddingLeft();
         }
 
+        int iconSize = (int) (24 * d);
+        int iconToTextGap = (int) (18 * d);
+        if (sample != null && card != null) {
+            TextView sampleTitle = findFirstTextView(sample);
+            if (sampleTitle != null) {
+                int[] cardLoc = new int[2];
+                int[] textLoc = new int[2];
+                card.getLocationOnScreen(cardLoc);
+                sampleTitle.getLocationOnScreen(textLoc);
+                int relTextX = textLoc[0] - cardLoc[0];
+                int computedGap = relTextX - padH - iconSize;
+                if (computedGap >= (int) (8 * d) && computedGap <= (int) (40 * d)) {
+                    iconToTextGap = computedGap;
+                }
+            }
+        }
+
         LinearLayout row = new LinearLayout(ctx);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, rowHeight);
-        lp.setMargins(sideMargin, topMargin, sideMargin, bottomMargin);
+        lp.setMargins(sideMargin, gapBetweenCards, sideMargin, bottomMargin);
         row.setLayoutParams(lp);
 
         android.graphics.drawable.GradientDrawable bg = new android.graphics.drawable.GradientDrawable();
@@ -346,8 +379,8 @@ public class MainHook implements IXposedHookLoadPackage {
         icon.setImageResource(android.R.drawable.ic_menu_share);
         int accent = Color.parseColor("#0D84FF");
         icon.setImageTintList(ColorStateList.valueOf(active ? accent : Color.parseColor("#4CAF50")));
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams((int) (24 * d), (int) (24 * d));
-        iconLp.setMarginEnd((int) (14 * d));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(iconSize, iconSize);
+        iconLp.setMarginEnd(iconToTextGap);
         row.addView(icon, iconLp);
 
         TextView label = new TextView(ctx);
@@ -369,15 +402,75 @@ public class MainHook implements IXposedHookLoadPackage {
         return row;
     }
 
+    private TextView findFirstTextView(View v) {
+        if (v instanceof TextView) {
+            CharSequence t = ((TextView) v).getText();
+            if (t != null && t.length() > 1) return (TextView) v;
+        } else if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                TextView found = findFirstTextView(vg.getChildAt(i));
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
+    private void clearNativeUsbSelection(View v) {
+        if (v == null || USB_ROW_TAG.equals(v.getTag())) return;
+        if (v instanceof TextView) {
+            TextView tv = (TextView) v;
+            CharSequence t = tv.getText();
+            if (t != null) {
+                String s = t.toString();
+                if (s.equals("✓") || s.equals("✔")) {
+                    tv.setVisibility(View.INVISIBLE);
+                } else if (s.contains("Зарядка") || s.contains("Передача") || s.contains("Обратная")
+                        || s.contains("Charging") || s.contains("File transfer") || s.contains("PTP")) {
+                    tv.setTextColor(Color.parseColor("#1A1A1A"));
+                    tv.setTypeface(Typeface.DEFAULT);
+                }
+            }
+        } else if (v instanceof ImageView) {
+            ImageView iv = (ImageView) v;
+            int w = iv.getWidth();
+            int h = iv.getHeight();
+            if (w > 0 && h > 0 && w <= 72 && h <= 72 && iv.getLeft() > 500) {
+                iv.setVisibility(View.INVISIBLE);
+            }
+        } else if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                clearNativeUsbSelection(vg.getChildAt(i));
+            }
+        }
+    }
+
     private boolean isUsbTetheringActive() {
         try {
             Class<?> sp = Class.forName("android.os.SystemProperties");
-            String cfg = (String) sp.getMethod("get", String.class, String.class)
-                    .invoke(null, "sys.usb.config", "");
-            return cfg != null && cfg.contains("rndis");
-        } catch (Throwable ignored) {
-            return false;
-        }
+            Method get = sp.getMethod("get", String.class, String.class);
+            for (String prop : new String[]{"sys.usb.state", "sys.usb.config", "persist.sys.usb.config"}) {
+                String val = (String) get.invoke(null, prop, "");
+                if (val != null && val.contains("rndis")) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> en =
+                    java.net.NetworkInterface.getNetworkInterfaces();
+            while (en != null && en.hasMoreElements()) {
+                java.net.NetworkInterface ni = en.nextElement();
+                String name = ni.getName();
+                if (ni.isUp() && name != null
+                        && (name.startsWith("rndis") || name.startsWith("usb"))) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
     }
 
     private void enableUsbTethering(Context ctx, Dialog dlg, Activity act) {
