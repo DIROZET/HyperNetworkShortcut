@@ -193,27 +193,27 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private void injectUsbOptionIntoActivity(Activity act, ClassLoader cl) {
         if (act == null || act.isFinishing()) return;
-        Object screen = findPreferenceScreen(act, 0);
-        if (screen == null) {
-            XposedBridge.log("HyperNetworkShortcut USB: PreferenceScreen not found on " + act.getClass().getName());
-            return;
-        }
-        if (callSafe(screen, "findPreference", USB_ROW_TAG) != null) return;
+        Window w = act.getWindow();
+        if (w == null || w.getDecorView() == null) return;
+        View root = w.getDecorView();
+        if (root.findViewWithTag(USB_ROW_TAG) != null) return;
+
+        ViewGroup rv = findUsbListContainer(root);
+        if (rv == null || !(rv.getParent() instanceof ViewGroup)) return;
+
+        ViewGroup rvParent = (ViewGroup) rv.getParent();
+        int insertIndex = rvParent.indexOfChild(rv) + 1;
+
+        LinearLayout row = buildUsbRow(act, rvParent, isUsbTetheringActive());
+        row.setTag(USB_ROW_TAG);
+        row.setOnClickListener(v -> enableUsbTethering(act, null, act));
+
         try {
-            Object container = findContainer(screen);
-            Class<?> prefCls = findPrefClass(cl, container);
-            if (prefCls == null) return;
-            Object pref = createPrefInstance(prefCls, act);
-            callSafe(pref, "setKey", USB_ROW_TAG);
-            callSafe(pref, "setTitle", "USB модем");
-            callSafe(pref, "setOrder", 100);
-            callSafe(pref, "setChecked", isUsbTetheringActive());
-            bindClick(pref, () -> enableUsbTethering(act, null, act));
-            XposedHelpers.callMethod(container, "addPreference", pref);
-            XposedBridge.log("HyperNetworkShortcut added USB модем preference into "
-                    + container.getClass().getName());
+            rvParent.addView(row, insertIndex);
+            XposedBridge.log("HyperNetworkShortcut added USB модем below RV into "
+                    + rvParent.getClass().getName() + " at index=" + insertIndex);
         } catch (Throwable t) {
-            XposedBridge.log("HyperNetworkShortcut usb pref error: " + t);
+            XposedBridge.log("HyperNetworkShortcut USB parent add error: " + t);
         }
     }
 
