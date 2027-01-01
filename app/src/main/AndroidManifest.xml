@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://android.com">
+    <application android:label="HyperOS Network Shortcut">
+        <meta-data
+            android:name="xposedmodule"
+            android:value="true" />
+        <meta-data
+            android:name="xposeddescription"
+            android:value="Direct preferred network type on mobile data long-press + 5G/4G/3G only modes" />
+        <meta-data
+            android:name="xposedminversion"
+            android:value="93" />
+        <meta-data
+            android:name="xposedscope"
+            android:value="com.android.systemui;miui.systemui.plugin;com.android.phone;com.android.settings" />
+    </application>
+</manifest>
