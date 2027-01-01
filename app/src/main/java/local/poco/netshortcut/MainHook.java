@@ -191,44 +191,36 @@ public class MainHook implements IXposedHookLoadPackage {
         });
     }
 
-
     private void injectUsbOptionIntoActivity(Activity act, ClassLoader cl) {
         if (act == null || act.isFinishing()) return;
-        Window w = act.getWindow();
-        if (w != null && w.getDecorView() != null) {
-            injectUsbRowIntoViewTree(act, w.getDecorView(), null, act);
-        }
         Object screen = findPreferenceScreen(act, 0);
-        if (screen != null && callSafe(screen, "findPreference", USB_ROW_TAG) == null) {
-            try {
-                Object container = findContainer(screen);
-                Class<?> prefCls = findPrefClass(cl, container);
-                if (prefCls == null) return;
-                Object pref = createPrefInstance(prefCls, act);
-                callSafe(pref, "setKey", USB_ROW_TAG);
-                callSafe(pref, "setTitle", "USB модем");
-                callSafe(pref, "setOrder", 100);
-                boolean rndis = isUsbTetheringActive();
-                callSafe(pref, "setChecked", rndis);
-                bindClick(pref, () -> enableUsbTethering(act, null, act));
-                XposedHelpers.callMethod(container, "addPreference", pref);
-            } catch (Throwable t) {
-                XposedBridge.log("HyperNetworkShortcut usb pref error: " + t);
-            }
+        if (screen == null) {
+            XposedBridge.log("HyperNetworkShortcut USB: PreferenceScreen not found on " + act.getClass().getName());
+            return;
+        }
+        if (callSafe(screen, "findPreference", USB_ROW_TAG) != null) return;
+        try {
+            Object container = findContainer(screen);
+            Class<?> prefCls = findPrefClass(cl, container);
+            if (prefCls == null) return;
+            Object pref = createPrefInstance(prefCls, act);
+            callSafe(pref, "setKey", USB_ROW_TAG);
+            callSafe(pref, "setTitle", "USB модем");
+            callSafe(pref, "setOrder", 100);
+            callSafe(pref, "setChecked", isUsbTetheringActive());
+            bindClick(pref, () -> enableUsbTethering(act, null, act));
+            XposedHelpers.callMethod(container, "addPreference", pref);
+            XposedBridge.log("HyperNetworkShortcut added USB модем preference into "
+                    + container.getClass().getName());
+        } catch (Throwable t) {
+            XposedBridge.log("HyperNetworkShortcut usb pref error: " + t);
         }
     }
 
     private void injectUsbRowIntoViewTree(Context ctx, View root, Dialog dlg, Activity act) {
-        if (root == null || root.findViewWithTag(USB_ROW_TAG) != null) return;
-        ViewGroup listContainer = findUsbListContainer(root);
-        if (listContainer == null || listContainer.getChildCount() == 0) return;
-
-        boolean active = isUsbTetheringActive();
-        LinearLayout row = buildUsbRow(ctx, listContainer, active);
-        row.setTag(USB_ROW_TAG);
-        row.setOnClickListener(v -> enableUsbTethering(ctx, dlg, act));
-        listContainer.addView(row);
-        XposedBridge.log("HyperNetworkShortcut added USB модем row into " + listContainer.getClass().getName());
+        if (act != null) {
+            injectUsbOptionIntoActivity(act, ctx.getClassLoader());
+        }
     }
 
     private ViewGroup findUsbListContainer(View root) {
