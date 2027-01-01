@@ -199,21 +199,38 @@ public class MainHook implements IXposedHookLoadPackage {
         if (root.findViewWithTag(USB_ROW_TAG) != null) return;
 
         ViewGroup rv = findUsbListContainer(root);
-        if (rv == null || !(rv.getParent() instanceof ViewGroup)) return;
+        if (rv == null) return;
 
-        ViewGroup rvParent = (ViewGroup) rv.getParent();
-        int insertIndex = rvParent.indexOfChild(rv) + 1;
-
-        LinearLayout row = buildUsbRow(act, rvParent, isUsbTetheringActive());
+        LinearLayout row = buildUsbRow(act, rv, isUsbTetheringActive());
         row.setTag(USB_ROW_TAG);
         row.setOnClickListener(v -> enableUsbTethering(act, null, act));
 
-        try {
-            rvParent.addView(row, insertIndex);
-            XposedBridge.log("HyperNetworkShortcut added USB модем below RV into "
-                    + rvParent.getClass().getName() + " at index=" + insertIndex);
-        } catch (Throwable t) {
-            XposedBridge.log("HyperNetworkShortcut USB parent add error: " + t);
+        View child = rv;
+        ViewGroup cur = rv.getParent() instanceof ViewGroup ? (ViewGroup) rv.getParent() : null;
+        while (cur != null) {
+            if (cur instanceof LinearLayout
+                    && ((LinearLayout) cur).getOrientation() == LinearLayout.VERTICAL) {
+                int idx = cur.indexOfChild(child) + 1;
+                cur.addView(row, idx);
+                XposedBridge.log("HyperNetworkShortcut added USB модем into vertical LL "
+                        + cur.getClass().getName() + " at index=" + idx);
+                return;
+            }
+            child = cur;
+            cur = cur.getParent() instanceof ViewGroup ? (ViewGroup) cur.getParent() : null;
+        }
+
+        View content = act.findViewById(android.R.id.content);
+        if (content instanceof ViewGroup) {
+            float d = act.getResources().getDisplayMetrics().density;
+            android.widget.FrameLayout.LayoutParams flp = new android.widget.FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (int) (58 * d),
+                    Gravity.BOTTOM);
+            int m = (int) (16 * d);
+            flp.setMargins(m, 0, m, (int) (24 * d));
+            ((ViewGroup) content).addView(row, flp);
+            XposedBridge.log("HyperNetworkShortcut added USB модем into android.R.id.content");
         }
     }
 
