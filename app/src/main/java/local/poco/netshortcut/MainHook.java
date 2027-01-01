@@ -155,41 +155,42 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private void hookUsbDetailsMenu(ClassLoader cl) {
         Handler main = new Handler(Looper.getMainLooper());
-        Class<?> usbAct = XposedHelpers.findClassIfExists(
-                "com.android.settings.Settings$UsbDetailsActivity", cl);
-        if (usbAct != null) {
-            XposedBridge.hookAllMethods(usbAct, "onResume", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.thisObject instanceof Activity) {
-                        Activity act = (Activity) param.thisObject;
-                        activeUsbActivity = act;
-                        main.postDelayed(() -> injectUsbOptionIntoActivity(act, cl), 80L);
-                        main.postDelayed(() -> injectUsbOptionIntoActivity(act, cl), 250L);
-                    }
-                }
-            });
-            XposedBridge.hookAllMethods(usbAct, "onDestroy", new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (activeUsbActivity == param.thisObject) activeUsbActivity = null;
-                }
-            });
-        }
+        XposedBridge.hookAllMethods(Activity.class, "onResume", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (!(param.thisObject instanceof Activity)) return;
+                Activity act = (Activity) param.thisObject;
+                String clsName = act.getClass().getName();
+                if (!clsName.toLowerCase().contains("usb")) return;
+                XposedBridge.log("HyperNetworkShortcut USB activity resumed: " + clsName);
+                activeUsbActivity = act;
+                main.postDelayed(() -> injectUsbOptionIntoActivity(act, cl), 100L);
+                main.postDelayed(() -> injectUsbOptionIntoActivity(act, cl), 350L);
+            }
+        });
+
+        XposedBridge.hookAllMethods(Activity.class, "onDestroy", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                if (activeUsbActivity == param.thisObject) activeUsbActivity = null;
+            }
+        });
 
         XposedBridge.hookAllMethods(Dialog.class, "show", new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 Dialog dlg = (Dialog) param.thisObject;
+                XposedBridge.log("HyperNetworkShortcut Dialog.show: " + dlg.getClass().getName());
                 main.postDelayed(() -> {
                     Window w = dlg.getWindow();
                     if (w != null && w.getDecorView() != null) {
                         injectUsbRowIntoViewTree(dlg.getContext(), w.getDecorView(), dlg, activeUsbActivity);
                     }
-                }, 60L);
+                }, 100L);
             }
         });
     }
+
 
     private void injectUsbOptionIntoActivity(Activity act, ClassLoader cl) {
         if (act == null || act.isFinishing()) return;
@@ -233,6 +234,7 @@ public class MainHook implements IXposedHookLoadPackage {
     private ViewGroup findUsbListContainer(View root) {
         List<TextView> matches = new ArrayList<>();
         collectMatchingTexts(root, matches);
+        XposedBridge.log("HyperNetworkShortcut USB text matches: " + matches.size());
         if (matches.size() < 2) return null;
 
         ViewGroup parent = matches.get(0).getParent() instanceof ViewGroup
@@ -248,7 +250,9 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             }
-            if (hitChildren >= 2 && parent instanceof LinearLayout) {
+            if (hitChildren >= 2) {
+                XposedBridge.log("HyperNetworkShortcut USB parent: " + parent.getClass().getName()
+                        + " children=" + parent.getChildCount());
                 return parent;
             }
             parent = parent.getParent() instanceof ViewGroup ? (ViewGroup) parent.getParent() : null;
