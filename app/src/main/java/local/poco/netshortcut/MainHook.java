@@ -1,22 +1,35 @@
 package local.poco.netshortcut;
 
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.net.ConnectivityManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.Window;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Executor;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -31,7 +44,12 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final long MASK_3G_ONLY = (1L << 2) | (1L << 7) | (1L << 8) | (1L << 9) | (1L << 14);
     private static final int REASON_USER = 0;
 
+    private static final int TETHERING_USB = 1;
+    private static final long USB_FUNCTION_RNDIS = 1L << 5;
+    private static final String USB_ROW_TAG = "poco_usb_tether_row";
+
     private final Set<String> hookedClasses = new HashSet<>();
+    private volatile Activity activeUsbActivity;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -46,6 +64,9 @@ public class MainHook implements IXposedHookLoadPackage {
             hookTargetClass(XposedHelpers.findClassIfExists(
                     "com.android.phone.settings.PreferredNetworkTypeListFragment",
                     lpparam.classLoader), lpparam.classLoader);
+        }
+        if ("com.android.settings".equals(pkg)) {
+            hookUsbDetailsMenu(lpparam.classLoader);
         }
     }
 
@@ -130,6 +151,251 @@ public class MainHook implements IXposedHookLoadPackage {
         } catch (Throwable t) {
             XposedBridge.log("HyperNetworkShortcut launch error: " + t);
         }
+    }
+
+    private void hookUsbDetailsMenu(ClassLoader cl) {
+        Handler main = new Handler(Looper.getMainLooper());
+        Class<?> usbAct = XposedHelpers.findClassIfExists(
+                "com.android.settings.Settings$UsbDetailsActivity", cl);
+        if (usbAct != null) {
+            XposedBridge.hookAllMethods(usbAct, "onResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        Activity act = (Activity) param.thisObject;
+                        activeUsbActivity = act;
+                        main.postDelayed(() -> injectUsbOptionIntoActivity(act, cl), 80L);
+                        main.postDelayed(() -> injectUsbOptionIntoActivity(act, cl), 250L);
+                    }
+                }
+            });
+            XposedBridge.hookAllMethods(usbAct, "onDestroy", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (activeUsbActivity == param.thisObject) activeUsbActivity = null;
+                }
+            });
+        }
+
+        XposedBridge.hookAllMethods(Dialog.class, "show", new XC_MethodHook() {
+            @Override
+            protected void afterHookedMethod(MethodHookParam param) {
+                Dialog dlg = (Dialog) param.thisObject;
+                main.postDelayed(() -> {
+                    Window w = dlg.getWindow();
+                    if (w != null && w.getDecorView() != null) {
+                        injectUsbRowIntoViewTree(dlg.getContext(), w.getDecorView(), dlg, activeUsbActivity);
+                    }
+                }, 60L);
+            }
+        });
+    }
+
+    private void injectUsbOptionIntoActivity(Activity act, ClassLoader cl) {
+        if (act == null || act.isFinishing()) return;
+        Window w = act.getWindow();
+        if (w != null && w.getDecorView() != null) {
+            injectUsbRowIntoViewTree(act, w.getDecorView(), null, act);
+        }
+        Object screen = findPreferenceScreen(act, 0);
+        if (screen != null && callSafe(screen, "findPreference", USB_ROW_TAG) == null) {
+            try {
+                Object container = findContainer(screen);
+                Class<?> prefCls = findPrefClass(cl, container);
+                if (prefCls == null) return;
+                Object pref = createPrefInstance(prefCls, act);
+                callSafe(pref, "setKey", USB_ROW_TAG);
+                callSafe(pref, "setTitle", "USB модем");
+                callSafe(pref, "setOrder", 100);
+                boolean rndis = isUsbTetheringActive();
+                callSafe(pref, "setChecked", rndis);
+                bindClick(pref, () -> enableUsbTethering(act, null, act));
+                XposedHelpers.callMethod(container, "addPreference", pref);
+            } catch (Throwable t) {
+                XposedBridge.log("HyperNetworkShortcut usb pref error: " + t);
+            }
+        }
+    }
+
+    private void injectUsbRowIntoViewTree(Context ctx, View root, Dialog dlg, Activity act) {
+        if (root == null || root.findViewWithTag(USB_ROW_TAG) != null) return;
+        ViewGroup listContainer = findUsbListContainer(root);
+        if (listContainer == null || listContainer.getChildCount() == 0) return;
+
+        boolean active = isUsbTetheringActive();
+        LinearLayout row = buildUsbRow(ctx, listContainer, active);
+        row.setTag(USB_ROW_TAG);
+        row.setOnClickListener(v -> enableUsbTethering(ctx, dlg, act));
+        listContainer.addView(row);
+        XposedBridge.log("HyperNetworkShortcut added USB модем row into " + listContainer.getClass().getName());
+    }
+
+    private ViewGroup findUsbListContainer(View root) {
+        List<TextView> matches = new ArrayList<>();
+        collectMatchingTexts(root, matches);
+        if (matches.size() < 2) return null;
+
+        ViewGroup parent = matches.get(0).getParent() instanceof ViewGroup
+                ? (ViewGroup) matches.get(0).getParent() : null;
+        while (parent != null) {
+            int hitChildren = 0;
+            for (int i = 0; i < parent.getChildCount(); i++) {
+                View child = parent.getChildAt(i);
+                for (TextView tv : matches) {
+                    if (isDescendant(child, tv)) {
+                        hitChildren++;
+                        break;
+                    }
+                }
+            }
+            if (hitChildren >= 2 && parent instanceof LinearLayout) {
+                return parent;
+            }
+            parent = parent.getParent() instanceof ViewGroup ? (ViewGroup) parent.getParent() : null;
+        }
+        return null;
+    }
+
+    private void collectMatchingTexts(View v, List<TextView> out) {
+        if (v instanceof TextView) {
+            CharSequence cs = ((TextView) v).getText();
+            if (cs != null) {
+                String s = cs.toString();
+                if (s.contains("Зарядка") || s.contains("Передача") || s.contains("Обратная")
+                        || s.contains("Charging") || s.contains("File transfer") || s.contains("PTP")) {
+                    out.add((TextView) v);
+                }
+            }
+        } else if (v instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) v;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                collectMatchingTexts(vg.getChildAt(i), out);
+            }
+        }
+    }
+
+    private boolean isDescendant(View ancestor, View target) {
+        View cur = target;
+        while (cur != null) {
+            if (cur == ancestor) return true;
+            cur = cur.getParent() instanceof View ? (View) cur.getParent() : null;
+        }
+        return false;
+    }
+
+    private LinearLayout buildUsbRow(Context ctx, ViewGroup parent, boolean active) {
+        View sample = parent.getChildAt(parent.getChildCount() - 1);
+        float d = ctx.getResources().getDisplayMetrics().density;
+
+        LinearLayout row = new LinearLayout(ctx);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                sample != null && sample.getHeight() > 0 ? sample.getHeight() : (int) (58 * d));
+        if (sample != null && sample.getLayoutParams() instanceof ViewGroup.MarginLayoutParams) {
+            ViewGroup.MarginLayoutParams smp = (ViewGroup.MarginLayoutParams) sample.getLayoutParams();
+            lp.setMargins(smp.leftMargin, smp.topMargin, smp.rightMargin, smp.bottomMargin);
+        }
+        row.setLayoutParams(lp);
+        if (sample != null && sample.getBackground() != null && sample.getBackground().getConstantState() != null) {
+            row.setBackground(sample.getBackground().getConstantState().newDrawable(ctx.getResources()).mutate());
+        } else {
+            row.setBackgroundColor(Color.WHITE);
+        }
+        int padH = sample != null && sample.getPaddingLeft() > 0 ? sample.getPaddingLeft() : (int) (18 * d);
+        row.setPadding(padH, 0, padH, 0);
+
+        ImageView icon = new ImageView(ctx);
+        icon.setImageResource(android.R.drawable.stat_sys_tether_usb);
+        int accent = Color.parseColor("#0D84FF");
+        icon.setImageTintList(ColorStateList.valueOf(active ? accent : Color.parseColor("#4CAF50")));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams((int) (24 * d), (int) (24 * d));
+        iconLp.setMarginEnd((int) (14 * d));
+        row.addView(icon, iconLp);
+
+        TextView label = new TextView(ctx);
+        label.setText("USB модем");
+        label.setTextSize(16f);
+        label.setTextColor(active ? accent : Color.parseColor("#1A1A1A"));
+        if (active) label.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        row.addView(label, textLp);
+
+        if (active) {
+            TextView check = new TextView(ctx);
+            check.setText("✓");
+            check.setTextSize(18f);
+            check.setTextColor(accent);
+            row.addView(check);
+        }
+        return row;
+    }
+
+    private boolean isUsbTetheringActive() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            String cfg = (String) sp.getMethod("get", String.class, String.class)
+                    .invoke(null, "sys.usb.config", "");
+            return cfg != null && cfg.contains("rndis");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void enableUsbTethering(Context ctx, Dialog dlg, Activity act) {
+        new Thread(() -> {
+            boolean started = false;
+            try {
+                Object tm = ctx.getSystemService("tethering");
+                if (tm != null) {
+                    Class<?> builderCls = Class.forName("android.net.TetheringManager$TetheringRequest$Builder");
+                    Object builder = builderCls.getConstructor(int.class).newInstance(TETHERING_USB);
+                    Object req = builderCls.getMethod("build").invoke(builder);
+                    Class<?> cbCls = Class.forName("android.net.TetheringManager$StartTetheringCallback");
+                    Object cb = Proxy.newProxyInstance(
+                            cbCls.getClassLoader(),
+                            new Class<?>[]{cbCls},
+                            (p, m, a) -> null
+                    );
+                    Executor exec = Runnable::run;
+                    tm.getClass().getMethod("startTethering", req.getClass(), Executor.class, cbCls)
+                            .invoke(tm, req, exec, cb);
+                    started = true;
+                }
+            } catch (Throwable t) {
+                XposedBridge.log("HyperNetworkShortcut TetheringManager fallback: " + t);
+            }
+
+            if (!started) {
+                try {
+                    ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+                    XposedHelpers.callMethod(cm, "startTethering", TETHERING_USB, false, null);
+                    started = true;
+                } catch (Throwable t) {
+                    XposedBridge.log("HyperNetworkShortcut ConnectivityManager fallback: " + t);
+                }
+            }
+
+            if (!started) {
+                try {
+                    Object usb = ctx.getSystemService(Context.USB_SERVICE);
+                    XposedHelpers.callMethod(usb, "setCurrentFunctions", USB_FUNCTION_RNDIS);
+                } catch (Throwable t) {
+                    XposedBridge.log("HyperNetworkShortcut UsbManager error: " + t);
+                }
+            }
+        }).start();
+
+        new Handler(Looper.getMainLooper()).post(() -> {
+            try {
+                if (dlg != null && dlg.isShowing()) dlg.dismiss();
+            } catch (Throwable ignored) {}
+            try {
+                if (act != null && !act.isFinishing()) act.finish();
+            } catch (Throwable ignored) {}
+        });
     }
 
     private void hookTargetClass(Class<?> cls, ClassLoader cl) {
@@ -217,7 +483,7 @@ public class MainHook implements IXposedHookLoadPackage {
         }
     }
 
-        private Object findPreferenceScreen(Object obj, int depth) {
+    private Object findPreferenceScreen(Object obj, int depth) {
         if (obj == null || depth > 2) return null;
         if (obj.getClass().getName().endsWith("PreferenceScreen")) return obj;
 
@@ -300,6 +566,35 @@ public class MainHook implements IXposedHookLoadPackage {
         return null;
     }
 
+    private Object createPrefInstance(Class<?> prefCls, Context ctx) {
+        try {
+            return XposedHelpers.newInstance(prefCls, ctx);
+        } catch (Throwable ignored) {
+            return XposedHelpers.newInstance(prefCls, ctx, null);
+        }
+    }
+
+    private void bindClick(Object pref, Runnable action) throws Throwable {
+        for (Method m : pref.getClass().getMethods()) {
+            if (m.getName().equals("setOnPreferenceClickListener") && m.getParameterCount() == 1) {
+                Class<?> lCls = m.getParameterTypes()[0];
+                Object proxy = Proxy.newProxyInstance(
+                        lCls.getClassLoader(),
+                        new Class<?>[]{lCls},
+                        (p, method, args) -> {
+                            if ("onPreferenceClick".equals(method.getName())) {
+                                action.run();
+                                return true;
+                            }
+                            return false;
+                        }
+                );
+                m.invoke(pref, proxy);
+                break;
+            }
+        }
+    }
+
     private int extractSubId(Object target) {
         for (String f : new String[]{"mSubId", "subId"}) {
             try {
@@ -335,36 +630,16 @@ public class MainHook implements IXposedHookLoadPackage {
             long mask,
             int order
     ) throws Throwable {
-        Object pref;
-        try {
-            pref = XposedHelpers.newInstance(prefCls, ctx);
-        } catch (Throwable ignored) {
-            pref = XposedHelpers.newInstance(prefCls, ctx, null);
-        }
+        Object pref = createPrefInstance(prefCls, ctx);
         callSafe(pref, "setKey", key);
         callSafe(pref, "setTitle", title);
         callSafe(pref, "setOrder", order);
         callSafe(pref, "setChecked", false);
 
-        for (Method m : pref.getClass().getMethods()) {
-            if (m.getName().equals("setOnPreferenceClickListener") && m.getParameterCount() == 1) {
-                Class<?> lCls = m.getParameterTypes()[0];
-                Object proxy = Proxy.newProxyInstance(
-                        lCls.getClassLoader(),
-                        new Class<?>[]{lCls},
-                        (p, method, args) -> {
-                            if ("onPreferenceClick".equals(method.getName())) {
-                                uncheckNativeItems(container);
-                                applyMaskAndClose(ctx, target, subId, mask);
-                                return true;
-                            }
-                            return false;
-                        }
-                );
-                m.invoke(pref, proxy);
-                break;
-            }
-        }
+        bindClick(pref, () -> {
+            uncheckNativeItems(container);
+            applyMaskAndClose(ctx, target, subId, mask);
+        });
         XposedHelpers.callMethod(container, "addPreference", pref);
         return pref;
     }
